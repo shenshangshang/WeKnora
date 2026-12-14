@@ -404,6 +404,30 @@ func (r *chunkRepository) UpdateChunk(ctx context.Context, chunk *types.Chunk) e
 	return r.db.WithContext(ctx).Omit("SeqID").Save(chunk).Error
 }
 
+// SetGraphExtractMarker checks the snapshot and patches the live JSON in one UPDATE.
+// Zero affected rows means an obsolete task; never insert or retry with newer content.
+func (r *chunkRepository) SetGraphExtractMarker(
+	ctx context.Context, tenantID uint64, id, content string, revision int, marker types.JSON,
+) error {
+	db := r.db.WithContext(ctx).Model(&types.Chunk{}).
+		Where("tenant_id = ? AND id = ? AND content_revision = ?", tenantID, id, revision)
+	condition := "content = ?"
+	var patch string
+	switch db.Dialector.Name() {
+	case "postgres":
+		patch = `jsonb_set(COALESCE(NULLIF(metadata::jsonb, 'null'::jsonb), '{}'::jsonb), '{graph_extract}', CAST(? AS jsonb))`
+	case "mysql":
+		// Default collations may ignore case and trailing whitespace.
+		condition = "BINARY content = BINARY ?"
+		patch = `JSON_SET(IF(metadata IS NULL OR JSON_TYPE(metadata) = 'NULL', JSON_OBJECT(), metadata), '$.graph_extract', CAST(? AS JSON))`
+	case "sqlite":
+		patch = `json_set(COALESCE(NULLIF(NULLIF(metadata, ''), 'null'), '{}'), '$.graph_extract', json(?))`
+	default:
+		return fmt.Errorf("unsupported graph marker dialect %q", db.Dialector.Name())
+	}
+	return db.Where(condition, content).UpdateColumn("metadata", gorm.Expr(patch, string(marker))).Error
+}
+
 func (r *chunkRepository) CreateChunkRevision(ctx context.Context, revision *types.ChunkRevision) error {
 	return r.db.WithContext(ctx).Create(revision).Error
 }

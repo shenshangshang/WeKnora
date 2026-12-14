@@ -22,6 +22,8 @@ type ChunkRepository interface {
 	CreateChunks(ctx context.Context, chunks []*types.Chunk) error
 	// GetChunkByID gets a chunk by id
 	GetChunkByID(ctx context.Context, tenantID uint64, id string) (*types.Chunk, error)
+	// SetGraphExtractMarker merges only the marker if the extracted snapshot is still current.
+	SetGraphExtractMarker(ctx context.Context, tenantID uint64, id, content string, revision int, marker types.JSON) error
 	// GetChunkByIDOnly gets a chunk by id without tenant filter (for permission resolution)
 	GetChunkByIDOnly(ctx context.Context, id string) (*types.Chunk, error)
 	// GetChunkBySeqID gets a chunk by seq_id

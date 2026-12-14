@@ -341,16 +341,13 @@ func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) error {
 	// Skip the LLM call when this exact chunk content was already extracted
 	// with the same extraction config fingerprint (model + custom prompt +
 	// tags + examples). The hash is stored in chunk.Metadata["graph_extract"].
-	if marker := readGraphExtractMarker(chunk.Metadata); marker != nil {
-		fp := graphExtractConfigFingerprint(p.ModelID, extractCfg)
-		if prevFp, _ := marker["fingerprint"].(string); prevFp == fp {
-			if prevHash, _ := marker["content_hash"].(string); prevHash == graphExtractContentHash(chunk.Content) {
-				logger.Infof(ctx,
-					"graph extract: chunk %s unchanged (hash match), skipping LLM extraction", p.ChunkID)
-				graphOut["skipped"] = "graph_hash_unchanged"
-				return nil
-			}
-		}
+	content, revision := chunk.Content, chunk.ContentRevision
+	hash := graphExtractContentHash(content)
+	fingerprint := graphExtractConfigFingerprint(p.ModelID, extractCfg)
+	if marker := readGraphExtractMarker(chunk.Metadata); marker["fingerprint"] == fingerprint && marker["content_hash"] == hash {
+		logger.Infof(ctx, "graph extract: chunk %s unchanged (hash match), skipping LLM extraction", p.ChunkID)
+		graphOut["skipped"] = "graph_hash_unchanged"
+		return nil
 	}
 
 	chatModel, err := s.modelService.GetChatModel(ctx, p.ModelID)
@@ -373,7 +370,7 @@ func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) error {
 		},
 	}
 	extractor := chatpipeline.NewExtractor(chatModel, template)
-	graph, err := extractor.Extract(ctx, chunk.Content)
+	graph, err := extractor.Extract(ctx, content)
 	if errors.Is(err, chatpipeline.ErrModelDeclined) {
 		// The model answered in prose (e.g. declined a table-of-contents
 		// chunk). Replaying the same input cannot help, so finish the task
@@ -394,6 +391,11 @@ func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) error {
 		return nil
 	}
 
+	if chunk.Content != content || chunk.ContentRevision != revision {
+		graphOut["skipped"] = "chunk_changed"
+		return nil
+	}
+
 	for _, node := range graph.Node {
 		node.Chunks = []string{chunk.ID}
 	}
@@ -407,7 +409,15 @@ func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) error {
 	}
 
 	// ---- Incremental graph extraction (fork patch): persist hash ----
-	if err := s.persistGraphExtractMarker(ctx, p.TenantID, p.ChunkID, graphExtractConfigFingerprint(p.ModelID, extractCfg)); err != nil {
+	marker, err := json.Marshal(map[string]string{
+		"fingerprint":  fingerprint,
+		"content_hash": hash,
+		"extracted_at": time.Now().UTC().Format(time.RFC3339),
+	})
+	if err == nil {
+		err = s.chunkRepo.SetGraphExtractMarker(ctx, p.TenantID, p.ChunkID, content, revision, marker)
+	}
+	if err != nil {
 		// Non-fatal: marker persistence failure only loses the skip
 		// optimization for this chunk, never the extraction itself.
 		logger.Warnf(ctx, "graph extract: failed to persist hash marker for %s: %v", p.ChunkID, err)
@@ -969,7 +979,6 @@ func (s *DataTableSummaryService) buildSampleDataDescription(ctx context.Context
 	return builder.String()
 }
 
-
 // ---- Incremental graph extraction (fork patch) helpers ----
 
 // graphExtractConfigFingerprint builds a stable fingerprint of everything
@@ -977,18 +986,13 @@ func (s *DataTableSummaryService) buildSampleDataDescription(ctx context.Context
 // tags and example text. When any of these change, extraction reruns even
 // for unchanged chunk content.
 func graphExtractConfigFingerprint(modelID string, cfg types.ExtractConfig) string {
-	h := sha256.New()
-	h.Write([]byte(modelID))
-	{
-		for _, t := range cfg.Tags {
-			h.Write([]byte(t))
-			h.Write([]byte{0})
-		}
-		h.Write([]byte(cfg.CustomInstructions))
-		h.Write([]byte{0})
-		h.Write([]byte(cfg.Text))
-	}
-	return hex.EncodeToString(h.Sum(nil))[:16]
+	// Structured encoding separates fields and includes example nodes and relations.
+	data, _ := json.Marshal(struct {
+		Model  string
+		Config types.ExtractConfig
+	}{modelID, cfg})
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:8])
 }
 
 // graphExtractContentHash hashes chunk content for skip-comparison.
@@ -996,34 +1000,6 @@ func graphExtractContentHash(content string) string {
 	h := sha256.New()
 	h.Write([]byte(content))
 	return hex.EncodeToString(h.Sum(nil))[:16]
-}
-
-// persistGraphExtractMarker writes the extraction marker into the chunk's
-// Metadata JSON so the next run can skip unchanged content. Uses a narrow
-// metadata-only update to avoid clobbering concurrent chunk edits.
-func (s *ChunkExtractService) persistGraphExtractMarker(ctx context.Context, tenantID uint64, chunkID, fingerprint string) error {
-	if s.chunkRepo == nil {
-		return nil
-	}
-	fresh, err := s.chunkRepo.GetChunkByID(ctx, tenantID, chunkID)
-	if err != nil || fresh == nil {
-		return err
-	}
-	md := readGraphExtractMeta(fresh.Metadata)
-	if md == nil {
-		md = map[string]interface{}{}
-	}
-	md["graph_extract"] = map[string]interface{}{
-		"fingerprint":  fingerprint,
-		"content_hash": graphExtractContentHash(fresh.Content),
-		"extracted_at": time.Now().UTC().Format(time.RFC3339),
-	}
-	raw, err := json.Marshal(md)
-	if err != nil {
-		return err
-	}
-	fresh.Metadata = types.JSON(raw)
-	return s.chunkRepo.UpdateChunk(ctx, fresh)
 }
 
 // readGraphExtractMeta decodes the chunk Metadata JSON into a map.
